@@ -5,7 +5,7 @@ import re
 import tempfile
 import urllib.request
 from pathlib import Path
-
+import sys
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import FSInputFile, Message
@@ -42,10 +42,10 @@ def is_owner(user_id: int) -> bool:
 
 
 async def run_yt_dlp(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
+    cmd = [sys.executable, "-m", "yt_dlp", *args]
     try:
         proc = await asyncio.create_subprocess_exec(
-            "yt-dlp",
-            *args,
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -56,7 +56,7 @@ async def run_yt_dlp(args: list[str], timeout: int = 180) -> tuple[int, str, str
             err.decode(errors="ignore"),
         )
     except FileNotFoundError:
-        return 127, "", "yt-dlp not found in PATH"
+        return 127, "", "python/yt_dlp not found"
     except asyncio.TimeoutError:
         return 124, "", "timeout"
 
@@ -77,18 +77,15 @@ async def download_media(url: str, directory: Path) -> list[Path]:
     code, _, err = await run_yt_dlp(
         [
             "--no-playlist",
-            "-f",
-            "bv*[filesize<45M]+ba/b[filesize<45M]/b/best",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            out_tmpl,
+            "-f", "best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "-o", out_tmpl,
             url,
         ],
         timeout=180,
     )
     if code != 0:
-        logger.warning("download failed: %s", err[-500:])
+        logger.warning("yt-dlp download failed: %s", err[-800:])
     return [p for p in sorted(directory.glob("*")) if p.is_file() and p.stat().st_size > 0]
 
 
@@ -162,33 +159,22 @@ async def publish_ig_or_x(bot: Bot, link: str, user_note: str, status: Message) 
         files = await download_media(link, tmpdir)
 
         if not files:
+            # یک بار دیگر فقط برای گرفتن پیام خطا
+            code, _, err = await run_yt_dlp(
+                ["--no-playlist", "-f", "best", "-o", str(tmpdir / "t.%(ext)s"), link],
+                timeout=120,
+            )
+            hint = (err or "")[-300:] or f"exit={code}"
             await bot.send_message(
                 settings.content_channel_id,
                 caption,
                 disable_web_page_preview=False,
             )
-            await status.edit_text("مدیا گرفته نشد؛ فقط متن/لینک ارسال شد.")
+            await status.edit_text(
+                f"⚠️ مدیا دانلود نشد؛ فقط لینک ارسال شد.\n\n<code>{hint}</code>",
+                parse_mode="HTML",
+            )
             return
-
-        first = True
-        for f in files[:10]:
-            cap = caption if first else None
-            first = False
-            ext = f.suffix.lower()
-            if ext in {".mp4", ".webm", ".mkv", ".mov"}:
-                await bot.send_video(
-                    settings.content_channel_id,
-                    video=FSInputFile(str(f)),
-                    caption=cap,
-                    supports_streaming=True,
-                )
-            else:
-                await bot.send_photo(
-                    settings.content_channel_id,
-                    photo=FSInputFile(str(f)),
-                    caption=cap,
-                )
-    await status.edit_text("مدیا + کپشن در کانال منتشر شد.")
 
 
 dp = Dispatcher()
