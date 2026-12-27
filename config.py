@@ -11,6 +11,7 @@ class Settings:
     bot_token: str
     content_channel_id: int
     owner_ids: frozenset[int]
+    cobalt_api: str
 
 
 def load_settings() -> Settings:
@@ -28,8 +29,11 @@ def load_settings() -> Settings:
         if part.isdigit():
             owners.add(int(part))
 
+    cobalt = os.getenv("COBALT_API", "https://api.cobalt.tools").strip().rstrip("/")
+
     return Settings(
         bot_token=token,
         content_channel_id=int(channel),
         owner_ids=frozenset(owners),
+        cobalt_api=cobalt or "https://api.cobalt.tools",
     )

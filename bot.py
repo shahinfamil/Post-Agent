@@ -4,8 +4,10 @@ import logging
 import re
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
@@ -28,7 +30,7 @@ RE_YT = re.compile(
 )
 
 VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".m4v"}
-IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def extract_link(text: str) -> tuple[str, str] | None:
@@ -47,35 +49,19 @@ def is_owner(user_id: int) -> bool:
     return user_id in settings.owner_ids
 
 
-async def run_cmd(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return (
-            proc.returncode or 0,
-            out.decode(errors="ignore"),
-            err.decode(errors="ignore"),
-        )
-    except FileNotFoundError:
-        return 127, "", f"command not found: {args[0]}"
-    except asyncio.TimeoutError:
-        return 124, "", "timeout"
-
-
-async def yt_dlp(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
-    return await run_cmd([sys.executable, "-m", "yt_dlp", *args], timeout=timeout)
-
-
-async def gallery_dl(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
-    # gallery-dl بعد از pip معمولاً به‌صورت ماژول هم قابل اجرا است
-    return await run_cmd(
-        [sys.executable, "-m", "gallery_dl", *args],
-        timeout=timeout,
-    )
+def youtube_video_id(url: str) -> str | None:
+    u = urlparse(url)
+    host = (u.netloc or "").lower()
+    if "youtu.be" in host:
+        return (u.path or "").strip("/").split("/")[0] or None
+    if "youtube.com" in host:
+        qs = parse_qs(u.query or "")
+        if qs.get("v"):
+            return qs["v"][0]
+        parts = [p for p in (u.path or "").split("/") if p]
+        if len(parts) >= 2 and parts[0] in {"shorts", "live", "embed"}:
+            return parts[1]
+    return None
 
 
 def build_caption(
@@ -90,165 +76,332 @@ def build_caption(
         parts.append(user_note)
     if title:
         parts.append(title)
-    if description and description != title:
+    if description and description.strip() and description.strip() != title:
         d = description.strip()
-        if len(d) > 500:
-            d = d[:500] + "…"
+        if len(d) > 450:
+            d = d[:450] + "…"
         parts.append(d)
     parts.append(link)
     text = "\n\n".join(parts)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-# ---------- یوتیوب: فقط متادیتا + تامبنیل ----------
+async def run_cmd(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return (
+            proc.returncode or 0,
+            out.decode(errors="ignore"),
+            err.decode(errors="ignore"),
+        )
+    except FileNotFoundError:
+        return 127, "", f"not found: {args[0]}"
+    except asyncio.TimeoutError:
+        return 124, "", "timeout"
+
+
+async def yt_dlp(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
+    return await run_cmd([sys.executable, "-m", "yt_dlp", *args], timeout=timeout)
+
+
+async def gallery_dl(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
+    return await run_cmd([sys.executable, "-m", "gallery_dl", *args], timeout=timeout)
+
+
+def http_get_bytes(url: str, timeout: int = 60) -> bytes | None:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; media-share-bot/1.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception as exc:
+        logger.warning("http get failed: %s", exc)
+        return None
+
+
+def http_download(url: str, dest: Path, min_size: int = 2000) -> bool:
+    data = http_get_bytes(url, timeout=120)
+    if not data or len(data) < min_size:
+        return False
+    dest.write_bytes(data)
+    return True
+
+
+def collect_media(directory: Path) -> tuple[list[Path], list[Path]]:
+    videos, images = [], []
+    for p in sorted(directory.rglob("*")):
+        if not p.is_file() or p.stat().st_size < 1000:
+            continue
+        ext = p.suffix.lower()
+        if ext in VIDEO_EXT:
+            videos.append(p)
+        elif ext in IMAGE_EXT:
+            images.append(p)
+    return videos, images
+
+
+def looks_like_mp4(path: Path) -> bool:
+    try:
+        head = path.read_bytes()[:64]
+        return b"ftyp" in head
+    except Exception:
+        return False
+
+
+# ---------- YouTube ----------
 async def publish_youtube(bot: Bot, link: str, user_note: str, status: Message) -> None:
+    title, desc = "ویدیو یوتیوب", ""
+    code, out, err = await yt_dlp(["-J", "--no-playlist", "--no-warnings", link], timeout=90)
+    if code == 0:
+        try:
+            info = json.loads(out)
+            title = str(info.get("title") or title).strip()
+            desc = str(info.get("description") or "").strip()
+        except json.JSONDecodeError:
+            logger.warning("yt-dlp JSON parse failed")
+    else:
+        logger.warning("yt-dlp -J failed: %s", err[-400:])
+
+    caption = build_caption(title, desc, link, user_note)
+    vid = youtube_video_id(link)
+
     with tempfile.TemporaryDirectory(prefix="yt_") as tmp:
         tmpdir = Path(tmp)
+        thumb: Path | None = None
+        if vid:
+            dest = tmpdir / "thumb.jpg"
+            for name in (
+                "maxresdefault.jpg",
+                "sddefault.jpg",
+                "hqdefault.jpg",
+                "mqdefault.jpg",
+            ):
+                url = f"https://i.ytimg.com/vi/{vid}/{name}"
+                if await asyncio.to_thread(http_download, url, dest, 5000):
+                    thumb = dest
+                    break
 
-        # متادیتا
-        code, out, err = await yt_dlp(["-J", "--no-playlist", link], timeout=90)
-        info = None
-        if code == 0:
-            try:
-                info = json.loads(out)
-            except json.JSONDecodeError:
-                info = None
-        else:
-            logger.warning("yt info failed: %s", err[-500:])
-
-        title = str((info or {}).get("title") or "ویدیو یوتیوب").strip()
-        desc = str((info or {}).get("description") or "").strip()
-        caption = build_caption(title, desc, link, user_note)
-
-        # تامبنیل با خود yt-dlp (قابل‌اعتمادتر از urllib تنها)
-        thumb_file: Path | None = None
-        code2, _, err2 = await yt_dlp(
-            [
-                "--no-playlist",
-                "--skip-download",
-                "--write-thumbnail",
-                "--convert-thumbnails",
-                "jpg",
-                "-o",
-                str(tmpdir / "thumb"),
-                link,
-            ],
-            timeout=90,
-        )
-        if code2 != 0:
-            logger.warning("yt thumb yt-dlp failed: %s", err2[-400:])
-
-        candidates = list(tmpdir.glob("thumb*")) + list(tmpdir.glob("*.jpg"))
-        candidates = [p for p in candidates if p.is_file() and p.stat().st_size > 0]
-        if candidates:
-            thumb_file = candidates[0]
-        else:
-            # fallback: URL داخل JSON
-            thumb_url = (info or {}).get("thumbnail")
-            if not thumb_url:
-                thumbs = (info or {}).get("thumbnails") or []
-                if thumbs:
-                    thumb_url = thumbs[-1].get("url")
-            if thumb_url:
-                dest = tmpdir / "thumb_dl.jpg"
-                try:
-                    urllib.request.urlretrieve(str(thumb_url), str(dest))
-                    if dest.exists() and dest.stat().st_size > 0:
-                        thumb_file = dest
-                except Exception as exc:
-                    logger.warning("urllib thumb failed: %s", exc)
-
-        if thumb_file:
+        if thumb:
             await bot.send_photo(
                 settings.content_channel_id,
-                photo=FSInputFile(str(thumb_file)),
+                photo=FSInputFile(str(thumb)),
                 caption=caption,
             )
-            await status.edit_text("✅ یوتیوب: تامبنیل + عنوان + لینک ارسال شد.")
+            await status.edit_text("✅ یوتیوب: تامبنیل + عنوان + لینک")
         else:
             await bot.send_message(
                 settings.content_channel_id,
                 caption,
                 disable_web_page_preview=False,
             )
-            await status.edit_text(
-                "⚠️ تامبنیل گرفته نشد؛ عنوان/لینک با preview ارسال شد.\n"
-                "روی سرور چک کن: python -m yt_dlp -J <url>"
-            )
+            await status.edit_text("⚠️ تامبنیل نشد؛ متن + لینک ارسال شد")
 
 
-# ---------- اینستا / ایکس: gallery-dl ----------
-async def publish_ig_or_x(bot: Bot, link: str, user_note: str, status: Message) -> None:
-    with tempfile.TemporaryDirectory(prefix="gx_") as tmp:
+# ---------- X / Twitter ----------
+async def publish_x(bot: Bot, link: str, user_note: str, status: Message) -> None:
+    caption_text = ""
+    code_i, out_i, _ = await yt_dlp(["-J", "--no-playlist", "--no-warnings", link], timeout=60)
+    if code_i == 0:
+        try:
+            info = json.loads(out_i)
+            caption_text = str(info.get("description") or info.get("title") or "").strip()
+        except json.JSONDecodeError:
+            pass
+    caption = build_caption("", caption_text, link, user_note)
+
+    with tempfile.TemporaryDirectory(prefix="x_") as tmp:
         tmpdir = Path(tmp)
 
-        code, out, err = await gallery_dl(
+        await yt_dlp(
             [
-                "--dest", str(tmpdir),
-                "--filename", "{id}_{num}.{extension}",
-                "--write-metadata",
+                "--no-playlist",
+                "-f",
+                "b",
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                str(tmpdir / "v.%(ext)s"),
                 link,
             ],
             timeout=180,
         )
-        if code != 0:
-            logger.warning("gallery-dl failed: %s", err[-800:] or out[-400:])
+        videos, _ = collect_media(tmpdir)
+        videos = [v for v in videos if v.stat().st_size > 20_000]
 
-        files = [
-            p
-            for p in sorted(tmpdir.rglob("*"))
-            if p.is_file() and p.suffix.lower() in VIDEO_EXT | IMAGE_EXT
-        ]
-        # متادیتا اختیاری برای کپشن
-        title = ""
-        desc = ""
-        meta_files = list(tmpdir.rglob("*.json"))
-        if meta_files:
-            try:
-                meta = json.loads(meta_files[0].read_text(encoding="utf-8", errors="ignore"))
-                desc = str(
-                    meta.get("description")
-                    or meta.get("content")
-                    or meta.get("title")
-                    or ""
-                ).strip()
-            except Exception:
-                pass
+        if videos:
+            v = max(videos, key=lambda p: p.stat().st_size)
+            await bot.send_video(
+                settings.content_channel_id,
+                video=FSInputFile(str(v)),
+                caption=caption,
+                supports_streaming=True,
+            )
+            await status.edit_text("✅ ایکس: ویدیو ارسال شد")
+            return
 
-        caption = build_caption(title, desc, link, user_note)
+        img_dir = tmpdir / "img"
+        img_dir.mkdir()
+        code, out, err = await gallery_dl(
+            [
+                "--dest",
+                str(img_dir),
+                "--filename",
+                "{id}_{num}.{extension}",
+                "-o",
+                "extractor.twitter.videos=false",
+                link,
+            ],
+            timeout=120,
+        )
+        _, images = collect_media(img_dir)
+        images = [i for i in images if i.stat().st_size > 12_000]
 
-        if not files:
+        if not images:
             await bot.send_message(
                 settings.content_channel_id,
                 caption,
                 disable_web_page_preview=False,
             )
-            hint = (err or out or "")[-250:]
             await status.edit_text(
-                f"⚠️ فایل مدیا نیامد؛ فقط متن/لینک.\n<code>{hint}</code>",
+                f"⚠️ ایکس: ویدیو/عکس مناسب نبود\n<code>{(err or out)[-220:]}</code>",
                 parse_mode="HTML",
             )
             return
 
         first = True
-        for f in files[:10]:
-            cap = caption if first else None
+        for img in images[:8]:
+            await bot.send_photo(
+                settings.content_channel_id,
+                photo=FSInputFile(str(img)),
+                caption=caption if first else None,
+            )
             first = False
-            if f.suffix.lower() in VIDEO_EXT:
+        await status.edit_text("✅ ایکس: عکس ارسال شد")
+
+
+# ---------- Instagram via Cobalt (no IG session) ----------
+def cobalt_resolve(url: str) -> dict:
+    endpoint = f"{settings.cobalt_api}/"
+    body = json.dumps({"url": url}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "media-share-bot/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode(errors="ignore")
+        try:
+            return json.loads(raw)
+        except Exception:
+            raise RuntimeError(f"Cobalt HTTP {e.code}: {raw[:300]}") from e
+
+
+def cobalt_media_urls(data: dict) -> list[str]:
+    urls: list[str] = []
+    status = data.get("status")
+    if status in {"tunnel", "redirect", "stream"} and data.get("url"):
+        urls.append(str(data["url"]))
+    elif status == "picker":
+        for item in data.get("picker") or []:
+            u = item.get("url")
+            if u:
+                urls.append(str(u))
+    elif data.get("url"):
+        urls.append(str(data["url"]))
+    # بعضی instanceها local-processing
+    if not urls and data.get("tunnel"):
+        urls.append(str(data["tunnel"]))
+    return urls
+
+
+async def publish_instagram(bot: Bot, link: str, user_note: str, status: Message) -> None:
+    # Cobalt معمولاً کپشن اینستا نمی‌دهد
+    caption = build_caption("", "", link, user_note)
+
+    try:
+        data = await asyncio.to_thread(cobalt_resolve, link)
+    except Exception as exc:
+        logger.exception("cobalt failed")
+        await bot.send_message(
+            settings.content_channel_id,
+            caption,
+            disable_web_page_preview=False,
+        )
+        await status.edit_text(
+            f"⚠️ Cobalt در دسترس نبود\n<code>{exc}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    urls = cobalt_media_urls(data)
+    if not urls:
+        await bot.send_message(
+            settings.content_channel_id,
+            caption,
+            disable_web_page_preview=False,
+        )
+        await status.edit_text(
+            f"⚠️ مدیا از Cobalt نیامد\n<code>{json.dumps(data, ensure_ascii=False)[:280]}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    with tempfile.TemporaryDirectory(prefix="ig_") as tmp:
+        tmpdir = Path(tmp)
+        sent = 0
+        for i, file_url in enumerate(urls[:10]):
+            lower = file_url.lower()
+            ext = ".mp4" if any(x in lower for x in ("mp4", "video", "mov")) else ".jpg"
+            path = tmpdir / f"m{i}{ext}"
+            ok = await asyncio.to_thread(http_download, file_url, path, 1000)
+            if not ok:
+                continue
+
+            is_video = path.suffix.lower() in VIDEO_EXT or looks_like_mp4(path)
+            if is_video and path.suffix.lower() not in VIDEO_EXT:
+                path = path.rename(path.with_suffix(".mp4"))
+
+            cap = caption if sent == 0 else None
+            if is_video:
                 await bot.send_video(
                     settings.content_channel_id,
-                    video=FSInputFile(str(f)),
+                    video=FSInputFile(str(path)),
                     caption=cap,
                     supports_streaming=True,
                 )
             else:
                 await bot.send_photo(
                     settings.content_channel_id,
-                    photo=FSInputFile(str(f)),
+                    photo=FSInputFile(str(path)),
                     caption=cap,
                 )
+            sent += 1
 
-        await status.edit_text("✅ مدیا + کپشن در کانال منتشر شد.")
+        if sent == 0:
+            await bot.send_message(
+                settings.content_channel_id,
+                caption,
+                disable_web_page_preview=False,
+            )
+            await status.edit_text("⚠️ دانلود فایل از URL برگشتی Cobalt fail شد")
+            return
+
+    await status.edit_text("✅ اینستاگرام (بدون سشن) ارسال شد")
 
 
 dp = Dispatcher()
@@ -260,14 +413,16 @@ async def cmd_start(message: Message) -> None:
         await message.answer("دسترسی مجاز نیست.")
         return
     await message.answer(
-        "لینک بفرست:\n"
-        "• اینستا / ایکس → gallery-dl (عکس/ویدیو + کپشن)\n"
-        "• یوتیوب → yt-dlp (تامبنیل + عنوان + لینک)"
+        "لینک را بفرست:\n\n"
+        "• یوتیوب → تامبنیل + عنوان + لینک\n"
+        "• ایکس → ویدیو یا عکس + متن\n"
+        "• اینستا → عکس/ویدیو (بدون سشن اینستا، از طریق Cobalt)\n\n"
+        "توضیح اختیاری را بالای لینک بنویس."
     )
 
 
 @dp.message(F.chat.type == "private", F.text)
-async def on_private_text(message: Message, bot: Bot) -> None:
+async def on_text(message: Message, bot: Bot) -> None:
     if not message.from_user or not is_owner(message.from_user.id):
         return
     if not message.text:
@@ -275,18 +430,20 @@ async def on_private_text(message: Message, bot: Bot) -> None:
 
     parsed = extract_link(message.text)
     if not parsed:
-        await message.answer("لینک اینستا، ایکس یا یوتیوب پیدا نشد.")
+        await message.answer("لینک اینستا / ایکس / یوتیوب پیدا نشد.")
         return
 
     link, platform = parsed
-    user_note = message.text.replace(link, "").strip()
+    note = message.text.replace(link, "").strip()
     status = await message.answer("⏳ در حال آماده‌سازی…")
 
     try:
         if platform == "yt":
-            await publish_youtube(bot, link, user_note, status)
+            await publish_youtube(bot, link, note, status)
+        elif platform == "x":
+            await publish_x(bot, link, note, status)
         else:
-            await publish_ig_or_x(bot, link, user_note, status)
+            await publish_instagram(bot, link, note, status)
     except Exception as exc:
         logger.exception("publish failed")
         await status.edit_text(f"❌ خطا: {exc}")
@@ -295,7 +452,7 @@ async def on_private_text(message: Message, bot: Bot) -> None:
 async def main() -> None:
     bot = Bot(token=settings.bot_token)
     await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("media-share-bot started")
+    logger.info("media-share-bot started (cobalt=%s)", settings.cobalt_api)
     await dp.start_polling(bot)
 
 
